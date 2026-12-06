@@ -8,6 +8,7 @@
   const GOAL_WORDS = 1300;
   const DEFAULTS = {
     newPerDay: 10, reviewsPerDay: 200, autoplay: true, rate: 0.9, voice: '', exampleOnFront: false,
+    answerMode: 'practice', typing: true, speaking: true, sounds: true, dailyXp: 300,
     learnSteps: [1, 10], relearnSteps: [10], gradIvl: 1, easyIvl: 4, startEase: 2.5,
     easyBonus: 1.3, hardFactor: 1.2, maxIvl: 36500, rollover: 4, learnAhead: 20
   };
@@ -241,9 +242,11 @@
       return `<button class="deck-row" data-go="#/deck/${d.id}">
         <span class="deck-name">${esc(d.name)}<small>${deckCards(d.id).length} карточек</small></span>${countsHtml(c)}</button>`;
     }).join('');
+    const xp = (td && td.xp) || 0, goal = S().dailyXp;
     view.innerHTML = `
       <div class="strip">
-        <div><b>${td ? td.n : 0}</b><span>ответов сегодня</span></div>
+        <div><b>${xp}<small> / ${goal} XP</small></b><span>цель дня${xp >= goal ? ' ✓' : ''}</span>
+          <div class="progress thin"><div style="width:${Math.min(100, xp / goal * 100)}%"></div></div></div>
         <div><b>${st.cur}</b><span>${st.today ? 'дней подряд 🔥' : 'дней подряд'}</span></div>
       </div>
       <div class="legend"><span class="c-new">новые</span><span class="c-learn">изучаемые</span><span class="c-rev">к повторению</span></div>
@@ -257,6 +260,7 @@
     setTop(d.name, { back: '#/' });
     const c = deckCounts(id);
     const any = c.new + c.learn + c.review > 0;
+    const mistakes = mistakesOf(id).length;
     let doneMsg = '';
     if (!any) {
       const nl = nextLearnLater(id);
@@ -271,6 +275,7 @@
           <div><b class="c-rev">${c.review}</b><span>К повторению</span></div>
         </div>
         ${any ? `<button class="btn primary big" data-go="#/study/${id}">Учить</button>` : doneMsg}
+        ${mistakes ? `<button class="btn ghost" data-go="#/practice/${id}">Работа над ошибками (${mistakes})</button>` : ''}
         <div class="row-btns">
           <button class="btn ghost" data-go="#/add/${id}">+ Карточка</button>
           <button class="btn ghost" data-go="#/browse/${id}">Все карточки</button>
@@ -284,49 +289,371 @@
       </section>`;
   }
 
+  /* ---------- упражнения с автопроверкой ---------- */
+  // Лестница сложности: узнать слово → вспомнить слово → написать или сказать его.
+  const EX = {
+    choose_ru:     { title: 'Выберите перевод' },
+    listen_choose: { title: 'Послушайте и выберите перевод' },
+    choose_en:     { title: 'Как это по-английски?' },
+    tiles:         { title: 'Соберите фразу по-английски' },
+    cloze_choose:  { title: 'Вставьте пропущенное слово' },
+    cloze_type:    { title: 'Впишите пропущенное слово', prod: true, typed: true },
+    type_en:       { title: 'Напишите по-английски', prod: true, typed: true },
+    listen_type:   { title: 'Напишите, что услышали', prod: true, typed: true },
+    speak:         { title: 'Скажите по-английски', prod: true }
+  };
+  const LADDER = {
+    1: ['choose_ru', 'listen_choose', 'choose_en'],
+    2: ['choose_en', 'tiles', 'cloze_choose', 'listen_choose'],
+    3: ['cloze_choose', 'tiles', 'type_en', 'listen_choose', 'speak'],
+    4: ['cloze_type', 'type_en', 'tiles', 'listen_type', 'speak'],
+    5: ['type_en', 'cloze_type', 'listen_type', 'speak']
+  };
+  const TYPED_FALLBACK = { cloze_type: 'cloze_choose', type_en: 'choose_en', listen_type: 'listen_choose' };
+  const HOMO = [['i', 'eye'], ['two', 'to', 'too'], ['know', 'no'], ['hear', 'here'], ['right', 'write'], ['their', 'there', "they're"],
+    ['for', 'four'], ['buy', 'by', 'bye'], ['one', 'won'], ['hour', 'our'], ['its', "it's"], ['be', 'bee'], ['see', 'sea'],
+    ['meet', 'meat'], ['week', 'weak'], ['new', 'knew'], ['weather', 'whether'], ['wait', 'weight'], ['would', 'wood'], ['read', 'red']];
+  const Recog = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let speakMutedUntil = 0, recog = null;
+
+  const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const pickOne = a => a[Math.floor(Math.random() * a.length)];
+  const norm = s => String(s || '').toLowerCase().replace(/[’‘`]/g, "'").replace(/[.,!?;:"«»()—–\-…]/g, ' ').replace(/\s+/g, ' ').trim();
+  const variants = front => [...new Set(String(front).replace(/\(.*?\)/g, '').split('/').map(norm).filter(Boolean))];
+  const words = s => String(s || '').split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '')).filter(Boolean);
+  // Расстояние между словами; перестановка двух соседних букв считается одной ошибкой.
+  function lev(a, b) {
+    if (!a.length) return b.length; if (!b.length) return a.length;
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 0; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+    return d[a.length][b.length];
+  }
+  const tolerance = len => len <= 3 ? 0 : len <= 7 ? 1 : 2;
+  function judgeText(input, answers) {
+    const n = norm(input);
+    if (answers.includes(n)) return 'ok';
+    return answers.some(a => lev(n, a) <= tolerance(a.length)) ? 'typo' : 'wrong';
+  }
+  function speechMatch(alt, answers) {
+    const a = norm(alt), padded = ' ' + a + ' ';
+    const accepted = new Set(answers);
+    for (const v of answers) for (const g of HOMO) if (g.includes(v)) g.forEach(x => accepted.add(x));
+    for (const v of accepted) {
+      if (padded.includes(' ' + v + ' ')) return true;
+      if (!v.includes(' ') && a.split(' ').some(w => lev(w, v) <= (v.length >= 6 ? 1 : 0))) return true;
+    }
+    return false;
+  }
+  // Где в примере стоит изучаемое слово (для упражнений с пропуском).
+  function findCloze(c) {
+    if (!c.ex) return null;
+    const ex = c.ex, low = ex.toLowerCase();
+    for (const v of variants(c.front)) {
+      if (v.includes(' ')) {
+        const re = new RegExp('(^|[^a-z])(' + v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')(?![a-z])');
+        const m = re.exec(low);
+        if (m) { const i = m.index + m[1].length; return { before: ex.slice(0, i), answer: ex.slice(i, i + v.length), after: ex.slice(i + v.length) }; }
+        continue;
+      }
+      const re = /[A-Za-z']+/g; let m;
+      while ((m = re.exec(ex))) {
+        const t = m[0].toLowerCase();
+        const stem = v.endsWith('e') ? v.slice(0, -1) : v;
+        if (t === v || (v.length >= 3 && [v + 's', v + 'es', v + 'ed', v + 'd', v + 'ing', stem + 'ing'].includes(t)))
+          return { before: ex.slice(0, m.index), answer: m[0], after: ex.slice(m.index + m[0].length) };
+      }
+    }
+    return null;
+  }
+  const ruWords = s => new Set(norm(s).split(/[\s;,]+/).filter(w => w.length >= 3));
+  function distractors(c, field, n, filter) {
+    const mine = norm(c[field]), myRu = ruWords(c.back);
+    const cand = shuffle(db.cards.filter(x => x.id !== c.id && x[field] && norm(x[field]) !== mine && (!filter || filter(x)) &&
+      ![...ruWords(x.back)].some(w => myRu.has(w))));
+    cand.sort((a, b) => (b.deck === c.deck) - (a.deck === c.deck));
+    const out = [], seen = new Set([mine]);
+    for (const x of cand) { const v = norm(x[field]); if (seen.has(v)) continue; seen.add(v); out.push(x[field]); if (out.length >= n) break; }
+    return out;
+  }
+  function level(c) {
+    if (c.type === 0) return 0;
+    if (c.type === 1) return c.step ? 2 : 1;
+    if (c.type === 3) return 1;
+    return c.ivl < 7 ? 3 : c.ivl < 21 ? 4 : 5;
+  }
+  function canSpeakNow() { return !!Recog && S().speaking && Date.now() > speakMutedUntil; }
+  function availableTypes(c, lvl) {
+    const s = S(), listen = 'speechSynthesis' in window, cz = findCloze(c);
+    const nw = words(c.ex).length;
+    return [...new Set(LADDER[lvl].map(t => (!s.typing && TYPED_FALLBACK[t]) || t))].filter(t =>
+      (!t.startsWith('listen') || listen) && (t !== 'speak' || canSpeakNow()) &&
+      (!t.startsWith('cloze') || cz) && (t !== 'tiles' || (nw >= 3 && nw <= 12)));
+  }
+  function buildEx(c, practice) {
+    const lvl0 = level(c), lvl = practice ? Math.max(3, lvl0) : lvl0;
+    let type = 'choose_ru';
+    if (lvl > 0) {
+      const av = availableTypes(c, lvl);
+      const pref = av.filter(t => t !== study.lastType);
+      type = pickOne(pref.length ? pref : av.length ? av : ['choose_ru']);
+    }
+    study.lastType = type;
+    const ex = { type, cardId: c.id, intro: lvl0 === 0 && !practice, start: Date.now(), hint: 0 };
+    if (type === 'choose_ru' || type === 'listen_choose') { ex.answer = c.back; ex.options = shuffle([c.back, ...distractors(c, 'back', 3)]); }
+    else if (type === 'choose_en') { ex.answer = c.front; ex.options = shuffle([c.front, ...distractors(c, 'front', 3)]); }
+    else if (type.startsWith('cloze')) {
+      ex.cz = findCloze(c); ex.answer = ex.cz.answer;
+      if (type === 'cloze_choose') ex.options = shuffle([ex.cz.answer, ...distractors(c, 'front', 3, x => !/[\s/]/.test(x.front.trim()))]);
+      else ex.answers = [norm(ex.cz.answer)];
+    } else if (type === 'tiles') {
+      ex.target = words(c.ex);
+      // Заглавная буква не должна подсказывать первое слово.
+      if (ex.target.length && !/^I('|$)/.test(ex.target[0])) ex.target[0] = ex.target[0].charAt(0).toLowerCase() + ex.target[0].slice(1);
+      const have = new Set(ex.target.map(norm));
+      const extra = [];
+      for (const x of shuffle(db.cards)) {
+        if (x.id === c.id || !x.ex) continue;
+        const w = pickOne(words(x.ex)).toLowerCase();
+        if (w && !have.has(norm(w))) { have.add(norm(w)); extra.push(w); }
+        if (extra.length >= 3) break;
+      }
+      ex.pool = shuffle([...ex.target, ...extra]); ex.picked = [];
+      ex.answer = c.ex;
+    } else { ex.answers = variants(c.front); ex.answer = c.front; }
+    return ex;
+  }
+
   /* ---------- экран: учёба ---------- */
-  const study = { deck: null, card: null, shown: false, shownAt: 0, sinceNew: 0, undo: [], timer: null, last: null };
-  function viewStudy(id) {
+  const study = { deck: null, card: null, mode: 'srs', queue: [], ex: null, phase: 'ask', shown: false, shownAt: 0,
+    sinceNew: 0, undo: [], timer: null, last: null, lastType: null, sess: null };
+  const newSess = () => ({ n: 0, ok: 0, xp: 0, start: Date.now() });
+  const exerciseMode = () => study.mode === 'practice' || S().answerMode !== 'classic';
+  function mistakesOf(deckId) {
+    const since = Date.now() - 14 * DAY;
+    return deckCards(deckId).filter(c => c.type !== 0 && ((c.lapses || 0) > 0 || (c.lastWrong || 0) > since))
+      .sort((a, b) => (b.lastWrong || 0) - (a.lastWrong || 0)).slice(0, 15);
+  }
+  function viewStudy(id, practice) {
     if (!deckById(id)) return go('#/');
-    if (study.deck !== id) { study.undo = []; study.sinceNew = 0; }
-    study.deck = id;
+    study.deck = id; study.mode = practice ? 'practice' : 'srs';
+    study.undo = []; study.sinceNew = 0; study.sess = newSess(); study.lastType = null;
+    study.queue = practice ? shuffle(mistakesOf(id).map(c => c.id)) : [];
     nextCard();
   }
   function nextCard() {
-    clearTimeout(study.timer);
-    const c = pickNext(study.deck, study.sinceNew, study.last);
-    if (!c) { study.card = null; renderStudyDone(); return; }
+    clearTimeout(study.timer); stopListening();
+    let c = null;
+    if (study.mode === 'practice') { while (study.queue.length && !c) c = cardById(study.queue.shift()); }
+    else c = pickNext(study.deck, study.sinceNew, study.last);
+    if (!c) { study.card = null; study.ex = null; renderStudyDone(); return; }
     study.card = c.id; study.shown = false; study.shownAt = Date.now();
-    if (c.type === 0) study.sinceNew = 0; else study.sinceNew++;
-    renderCard();
-    if (S().autoplay) speak(c.front);
+    if (study.mode !== 'practice') { if (c.type === 0) study.sinceNew = 0; else study.sinceNew++; }
+    if (!exerciseMode()) { study.ex = null; renderCard(); if (S().autoplay) speak(c.front); return; }
+    study.ex = buildEx(c, study.mode === 'practice');
+    study.phase = study.ex.intro ? 'intro' : 'ask';
+    renderEx(true);
   }
   function studyTop() {
     const d = deckById(study.deck);
-    setTop(d ? d.name : '', {
+    setTop(study.mode === 'practice' ? 'Работа над ошибками' : d ? d.name : '', {
       back: '#/deck/' + study.deck, tabs: false,
       actions: `<button class="icon-btn" data-act="undo" title="Отменить" ${study.undo.length ? '' : 'disabled'}>↶</button>` +
                (study.card ? `<button class="icon-btn" data-act="editCur" title="Редактировать">✎</button>` : '')
     });
   }
+  function remainingCount() {
+    if (study.mode === 'practice') return study.queue.length + (study.phase !== 'feedback' && study.card ? 1 : 0);
+    const c = deckCounts(study.deck); return c.new + c.learn + c.review;
+  }
+  function progressHtml(active) {
+    const done = study.sess.n, rem = remainingCount();
+    const pct = done + rem ? Math.round(done / (done + rem) * 100) : 100;
+    const counts = study.mode === 'practice' ? `<span class="muted">осталось ${rem}</span>` : countsHtml(deckCounts(study.deck), active);
+    return `<div class="prog-row"><div class="prog"><div style="width:${pct}%"></div></div>${counts}<span class="xp">${study.sess.xp} XP</span></div>`;
+  }
+  const speakBtn = (text, cls = '') => `<button class="speak ${cls}" data-act="speak" data-text="${esc(text)}" aria-label="Озвучить">🔊</button>`;
+  function optionsHtml(ex) {
+    const fb = study.phase === 'feedback';
+    return `<div class="options">${ex.options.map((o, i) => {
+      let cls = '';
+      if (fb && norm(o) === norm(ex.answer)) cls = 'right';
+      else if (fb && i === ex.choice) cls = 'wrong';
+      return `<button class="opt ${cls}" data-act="pick" data-i="${i}" ${fb ? 'disabled' : ''}><kbd>${i + 1}</kbd><span>${esc(o)}</span></button>`;
+    }).join('')}</div>`;
+  }
+  function inputHtml(ex) {
+    const fb = study.phase === 'feedback';
+    const hint = ex.hint ? `<p class="sub">Подсказка: <b>${esc(String(ex.answer || '').slice(0, ex.hint))}…</b></p>` : '';
+    return `<input id="ans" class="ans-input ${fb ? (ex.result === 'wrong' ? 'bad' : 'good') : ''}" autocomplete="off" autocapitalize="none" autocorrect="off"
+        spellcheck="false" lang="en" enterkeyhint="done" placeholder="Ответ по-английски" value="${esc(ex.typed || '')}" ${fb ? 'disabled' : ''}>
+      ${hint}${fb ? '' : `<button class="link" data-act="hint">Подсказать букву</button>`}`;
+  }
+  const playHtml = text => `<div class="play-row"><button class="play" data-act="speak" data-text="${esc(text)}">🔊</button>
+      <button class="play slow" data-act="speakSlow" data-text="${esc(text)}">🐢</button></div>`;
+  function exBody(ex, c) {
+    const fb = study.phase === 'feedback';
+    switch (ex.type) {
+      case 'choose_ru': return `<div class="prompt en">${esc(c.front)} ${speakBtn(c.front)}</div>${optionsHtml(ex)}`;
+      case 'listen_choose': return playHtml(c.front) + optionsHtml(ex);
+      case 'choose_en': return `<div class="prompt ru">${esc(c.back)}</div>${optionsHtml(ex)}`;
+      case 'cloze_choose': case 'cloze_type': {
+        const gap = fb ? esc(ex.cz.answer) : '&nbsp;'.repeat(Math.max(6, ex.cz.answer.length * 2));
+        return `<div class="prompt sent">${esc(ex.cz.before)}<span class="gap">${gap}</span>${esc(ex.cz.after)}</div>
+          ${c.exRu ? `<p class="sub">${esc(c.exRu)}</p>` : ''}<p class="sub">Слово: ${esc(c.back)}</p>
+          ${ex.type === 'cloze_choose' ? optionsHtml(ex) : inputHtml(ex)}`;
+      }
+      case 'type_en': return `<div class="prompt ru">${esc(c.back)}</div>${inputHtml(ex)}`;
+      case 'listen_type': return playHtml(c.front) + inputHtml(ex);
+      case 'tiles': {
+        const used = new Set(ex.picked);
+        return `${c.exRu ? `<div class="prompt ru small">${esc(c.exRu)}</div>` : ''}
+          <div class="tiles-answer ${fb ? (ex.result === 'wrong' ? 'bad' : 'good') : ''}">${ex.picked.map((k, j) =>
+            `<button class="tile" data-act="untile" data-j="${j}" ${fb ? 'disabled' : ''}>${esc(ex.pool[k])}</button>`).join('') || '<span class="muted">Нажимайте на слова по порядку</span>'}</div>
+          <div class="tiles-pool">${ex.pool.map((w, k) =>
+            `<button class="tile ${used.has(k) ? 'used' : ''}" data-act="tile" data-k="${k}" ${fb || used.has(k) ? 'disabled' : ''}>${esc(w)}</button>`).join('')}</div>`;
+      }
+      case 'speak': return `<div class="prompt ru">${esc(c.back)}</div>
+          <button class="mic ${ex.listening ? 'on' : ''}" data-act="mic" ${fb ? 'disabled' : ''}>🎤</button>
+          <p class="sub center">${ex.heard ? 'Услышано: «' + esc(ex.heard) + '»' + (fb ? '' : '. Попробуйте ещё раз') : ex.listening ? 'Говорите…' : 'Нажмите на микрофон и скажите слово'}</p>
+          ${fb ? '' : '<button class="link center" data-act="cantSpeak">Не могу сейчас говорить</button>'}`;
+    }
+    return '';
+  }
+  function feedbackHtml(ex, c) {
+    const ok = ex.result !== 'wrong', typo = ex.result === 'typo';
+    const n = ex.next;
+    const nextTxt = n ? (n.type === 2 ? 'через ' + fmtDays(n.ivl) : 'через ' + fmtNext(n, Date.now())) : '';
+    const correct = ex.type === 'tiles' ? c.ex : ex.answer;
+    const canOverride = !ok && ex.choice !== -1 && (EX[ex.type].typed || ex.type === 'speak' || ex.type === 'tiles');
+    return `<div class="fb-head">${ok ? (typo ? 'Почти! Есть опечатка' : ex.overridden ? 'Засчитано' : pickOne(['Верно!', 'Отлично!', 'Так держать!'])) : 'Неправильно'}</div>
+      ${!ok || typo ? `<div class="fb-ans">Правильно: <b>${esc(correct)}</b></div>` : ''}
+      <div class="fb-card"><b>${esc(c.front)}</b> ${speakBtn(c.front, 'sm')} — ${esc(c.back)}${c.ex ? `<br><i>${esc(c.ex)}</i>` : ''}</div>
+      <div class="row-btns">${canOverride ? '<button class="btn ghost" data-act="override">Я ответил верно</button>' : ''}
+        <button class="btn big ${ok ? 'okb' : 'badb'}" data-act="cont">Продолжить</button></div>
+      ${nextTxt ? `<small class="fb-next">Следующее повторение ${nextTxt}</small>` : ''}`;
+  }
+  function renderEx(fresh) {
+    const ex = study.ex, c = cardById(ex.cardId); if (!c) return nextCard();
+    studyTop();
+    const active = c.type === 0 ? 0 : c.type === 2 ? 2 : 1;
+    if (study.phase === 'intro') {
+      view.innerHTML = progressHtml(active) + `
+        <section class="ex"><div class="badge">Новое слово</div>
+          <div class="card intro"><div class="front">${esc(c.front)} ${speakBtn(c.front)}</div><hr>
+            <div class="back">${esc(c.back)}</div>
+            ${c.ex ? `<div class="ex-line">${esc(c.ex)} ${speakBtn(c.ex, 'sm')}</div>` : ''}${c.exRu ? `<div class="ex-ru">${esc(c.exRu)}</div>` : ''}
+            <p class="tap-hint">Произнесите слово и пример вслух, потом проверьте себя.</p></div></section>
+        <div class="answer-bar"><button class="btn primary big" data-act="introDone">Проверить себя</button></div>`;
+      if (fresh && S().autoplay) speak(c.front);
+      return;
+    }
+    const fb = study.phase === 'feedback';
+    let bar;
+    if (fb) bar = `<div class="sheet ${ex.result === 'wrong' ? 'bad' : 'good'}">${feedbackHtml(ex, c)}</div>`;
+    else if (EX[ex.type].typed) bar = `<button class="btn ghost" data-act="dunno">Не знаю</button><button class="btn primary big" data-act="check">Проверить</button>`;
+    else if (ex.type === 'tiles') bar = `<button class="btn ghost" data-act="dunno">Не знаю</button><button class="btn primary big" data-act="checkTiles" ${ex.picked.length ? '' : 'disabled'}>Проверить</button>`;
+    else bar = `<button class="btn ghost wide" data-act="dunno">Не знаю</button>`;
+    view.innerHTML = progressHtml(active) + `<section class="ex ${fb ? 'with-sheet' : ''}"><h2 class="ex-title">${EX[ex.type].title}</h2>${exBody(ex, c)}</section>
+      <div class="answer-bar ${fb ? 'fb' : 'two'}">${bar}</div>`;
+    const inp = $('#ans');
+    if (inp && !fb) {
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); checkTyped(); } });
+      inp.addEventListener('input', () => { ex.typed = inp.value; });
+      inp.focus();
+    }
+    if (fresh && ex.type.startsWith('listen')) speak(c.front);
+    if (fresh && ex.type === 'choose_ru' && S().autoplay) speak(c.front);
+  }
+  function finish(result) {
+    const ex = study.ex; if (!ex || study.phase !== 'ask') return;
+    stopListening();
+    const c = cardById(ex.cardId);
+    ex.result = result; ex.time = Date.now() - ex.start;
+    let r;
+    if (result === 'wrong') r = 1;
+    else if (result === 'typo' || ex.hint > 0 || ex.time > 25000) r = 2;
+    else if (EX[ex.type].prod && c.type === 2 && ex.time < 5000) r = 4;
+    else r = 3;
+    ex.next = commit(c, r, !!EX[ex.type].prod);
+    study.phase = 'feedback';
+    beep(result !== 'wrong');
+    renderEx();
+    if (S().autoplay) speak(ex.type === 'tiles' ? c.ex : c.front);
+  }
+  function pickOption(i) {
+    const ex = study.ex; if (!ex || study.phase !== 'ask' || !ex.options) return;
+    ex.choice = i; finish(norm(ex.options[i]) === norm(ex.answer) ? 'ok' : 'wrong');
+  }
+  function checkTyped() {
+    const ex = study.ex, inp = $('#ans'); if (!ex || !inp || study.phase !== 'ask') return;
+    ex.typed = inp.value; if (!inp.value.trim()) { inp.focus(); return; }
+    finish(judgeText(inp.value, ex.answers));
+  }
+  function checkTiles() {
+    const ex = study.ex; if (!ex || !ex.picked.length) return;
+    finish(norm(ex.picked.map(k => ex.pool[k]).join(' ')) === norm(ex.target.join(' ')) ? 'ok' : 'wrong');
+  }
+  function override() {
+    const ex = study.ex; if (!ex || ex.result !== 'wrong') return;
+    restoreUndo(study.undo.pop());
+    const c = cardById(ex.cardId);
+    if (study.mode === 'practice') study.queue = study.queue.filter(id => id !== c.id);
+    ex.result = 'ok'; ex.overridden = true;
+    ex.next = commit(c, 3, !!EX[ex.type].prod);
+    beep(true); renderEx();
+  }
+  function stopListening() { if (recog) { try { recog.abort(); } catch (e) {} recog = null; } }
+  function mic() {
+    const ex = study.ex; if (!ex || ex.type !== 'speak' || study.phase !== 'ask') return;
+    if (recog) { stopListening(); ex.listening = false; renderEx(); return; }
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
+    let got = false;
+    try {
+      recog = new Recog(); recog.lang = 'en-US'; recog.maxAlternatives = 5; recog.interimResults = false; recog.continuous = false;
+      recog.onresult = e => {
+        got = true; recog = null; if (study.ex !== ex) return;
+        const alts = Array.from(e.results[0]).map(a => a.transcript);
+        ex.heard = alts[0]; ex.listening = false;
+        if (alts.some(a => speechMatch(a, ex.answers))) finish('ok');
+        else { ex.tries = (ex.tries || 0) + 1; if (ex.tries >= 3) finish('wrong'); else renderEx(); }
+      };
+      recog.onerror = e => {
+        recog = null; if (study.ex !== ex) return;
+        ex.listening = false;
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
+          toast('Нет доступа к микрофону. Упражнения на речь выключены до перезапуска.');
+          speakMutedUntil = Infinity; cantSpeak(); return;
+        }
+        if (e.error !== 'aborted') toast('Не расслышал, попробуйте ещё раз');
+        renderEx();
+      };
+      recog.onend = () => { if (!got && study.ex === ex && ex.listening) { ex.listening = false; recog = null; renderEx(); } };
+      recog.start(); ex.listening = true; renderEx();
+    } catch (err) { recog = null; toast('Распознавание речи недоступно'); speakMutedUntil = Infinity; cantSpeak(); }
+  }
+  function cantSpeak() {
+    if (speakMutedUntil !== Infinity) { speakMutedUntil = Date.now() + HOUR; toast('Упражнения на речь выключены на час'); }
+    stopListening();
+    const c = cardById(study.card); if (!c) return;
+    study.ex = buildEx(c, study.mode === 'practice'); study.phase = 'ask'; renderEx(true);
+  }
+  // Классический режим: самооценка, как в Anki.
   function renderCard() {
     const c = cardById(study.card); if (!c) return nextCard();
     studyTop();
-    const cnt = deckCounts(study.deck);
     const active = c.type === 0 ? 0 : c.type === 2 ? 2 : 1;
     const now = Date.now();
-    const exBtn = c.ex ? `<button class="speak sm" data-act="speak" data-text="${esc(c.ex)}" aria-label="Озвучить пример">🔊</button>` : '';
-    view.innerHTML = `
+    view.innerHTML = progressHtml(active) + `
       <section class="study">
-        <div class="study-counts">${countsHtml(cnt, active)}</div>
         <div class="card" data-act="${study.shown ? '' : 'show'}">
-          <div class="front">${esc(c.front)}
-            <button class="speak" data-act="speak" data-text="${esc(c.front)}" aria-label="Озвучить">🔊</button></div>
-          ${S().exampleOnFront && c.ex && !study.shown ? `<div class="ex ex-front">${esc(c.ex)}</div>` : ''}
-          ${study.shown ? `
-            <hr>
-            <div class="back">${esc(c.back)}</div>
-            ${c.ex ? `<div class="ex">${esc(c.ex)} ${exBtn}</div>` : ''}
+          <div class="front">${esc(c.front)} ${speakBtn(c.front)}</div>
+          ${S().exampleOnFront && c.ex && !study.shown ? `<div class="ex-line ex-front">${esc(c.ex)}</div>` : ''}
+          ${study.shown ? `<hr><div class="back">${esc(c.back)}</div>
+            ${c.ex ? `<div class="ex-line">${esc(c.ex)} ${speakBtn(c.ex, 'sm')}</div>` : ''}
             ${c.exRu ? `<div class="ex-ru">${esc(c.exRu)}</div>` : ''}` : `<p class="tap-hint">Вспомните перевод и нажмите «Показать ответ»</p>`}
         </div>
       </section>
@@ -336,54 +663,107 @@
   }
   function renderStudyDone() {
     studyTop();
-    const nl = nextLearnLater(study.deck);
+    const practice = study.mode === 'practice';
+    const nl = practice ? null : nextLearnLater(study.deck);
     if (nl) {
       const ms = Math.max(1000, nl - Date.now() - S().learnAhead * MIN);
       study.timer = setTimeout(() => { if (location.hash === '#/study/' + study.deck) nextCard(); }, Math.min(ms, 2 ** 31 - 1));
     }
-    const td = dayStats(dayNum());
+    const s = study.sess, td = dayStats(dayNum()) || {};
+    const acc = s.n ? Math.round(s.ok / s.n * 100) : 0;
+    const goal = S().dailyXp, xpToday = td.xp || 0;
     view.innerHTML = `
       <section class="overview">
         <p class="done big-emoji">${nl ? '⏳' : '🎉'}</p>
-        <p class="done">${nl ? `Карточки на сейчас закончились. Изучаемые вернутся через ${Math.max(1, Math.ceil((nl - Date.now()) / MIN))} мин.` : 'Поздравляем! На сегодня в этой колоде всё.'}</p>
-        <p class="muted">Сегодня ответов: ${td ? td.n : 0}, новых слов: ${td ? td.nw : 0}.</p>
+        <p class="done">${practice ? (s.n ? 'Ошибки отработаны!' : 'Ошибок для тренировки пока нет.') :
+          nl ? `Слова на сейчас закончились. Изучаемые вернутся через ${Math.max(1, Math.ceil((nl - Date.now()) / MIN))} мин.` : 'На сегодня в этой колоде всё!'}</p>
+        ${s.n ? `<div class="tiles3">
+          <div class="tile"><b>+${s.xp}</b><span>XP</span></div>
+          <div class="tile"><b>${acc}%</b><span>верно</span></div>
+          <div class="tile"><b>${Math.max(1, Math.round((Date.now() - s.start) / MIN))}</b><span>мин</span></div></div>` : ''}
+        <p class="muted">Цель дня: ${Math.min(xpToday, goal)} из ${goal} XP${xpToday >= goal ? ' ✓' : ''}</p>
+        <div class="progress"><div style="width:${Math.min(100, xpToday / goal * 100)}%"></div></div>
+        ${s.n >= 8 && !practice ? `<p class="muted">${accuracyTip(acc)}</p>` : ''}
         <button class="btn primary" data-go="#/">К колодам</button>
+        ${!practice && mistakesOf(study.deck).length ? `<button class="btn ghost" data-go="#/practice/${study.deck}">Работа над ошибками</button>` : ''}
       </section>`;
+  }
+  function accuracyTip(acc) {
+    if (acc >= 95) return 'Слишком легко: можно добавить больше новых слов в день.';
+    if (acc < 75) return 'Много ошибок: завтра возьмите меньше новых слов и сделайте «Работу над ошибками».';
+    return 'Хороший уровень сложности: учиться лучше всего, когда верно примерно 80–90% ответов.';
   }
   function showAnswer() {
     if (!study.card || study.shown) return;
     study.shown = true; renderCard();
   }
-  function answer(r) {
-    const c = cardById(study.card); if (!c || !study.shown) return;
+  // Записывает ответ: интервал, статистику, XP. Возвращает новое состояние карточки.
+  function commit(c, r, prod) {
     const now = Date.now(), today = dayNum(now);
-    const before = JSON.stringify(dayStats(today) || null);
-    study.undo.push({ card: { ...c }, day: today, dayBefore: before, sinceNew: study.sinceNew });
+    const practice = study.mode === 'practice';
+    study.undo.push({ card: { ...c }, day: today, dayBefore: JSON.stringify(dayStats(today) || null), sinceNew: study.sinceNew,
+      queue: study.queue.slice(), sess: { ...study.sess } });
     if (study.undo.length > 30) study.undo.shift();
-    const n = schedule(c, r, now);
-    if (n.type === 2 && n.ivl >= 3) { n.ivl = fuzz(n.ivl); n.dueDay = today + n.ivl; }
-    n.reps = (c.reps || 0) + 1; n.mod = now;
-    if (c.type === 0) n.intro = today;
+    let n = { ...c };
+    if (!practice) {
+      n = schedule(c, r, now);
+      if (n.type === 2 && n.ivl >= 3) { n.ivl = fuzz(n.ivl); n.dueDay = today + n.ivl; }
+      n.reps = (c.reps || 0) + 1;
+      if (c.type === 0) n.intro = today;
+    }
+    n.mod = now; if (r === 1) n.lastWrong = now;
     db.cards[db.cards.indexOf(c)] = n;
     const d = dayStats(today, true);
-    d.n++; if (c.type === 2) { d.r++; d.rd[c.deck] = (d.rd[c.deck] || 0) + 1; }
-    if (c.type === 0) d.nw++;
-    if (r === 1) d.ag++;
-    d.ms += Math.min(now - study.shownAt, 60e3);
+    d.n++;
+    if (!practice) {
+      if (c.type === 2) { d.r++; d.rd[c.deck] = (d.rd[c.deck] || 0) + 1; }
+      if (c.type === 0) d.nw++;
+    }
+    if (r === 1) { d.ag++; d.bad = (d.bad || 0) + 1; } else d.ok = (d.ok || 0) + 1;
+    const xp = r === 1 ? 0 : prod ? 15 : 10;
+    d.xp = (d.xp || 0) + xp;
+    d.ms += Math.min(now - study.shownAt, 90e3);
+    study.sess.n++; if (r > 1) study.sess.ok++; study.sess.xp += xp;
+    if (practice && r === 1) study.queue.push(c.id);
     save();
     study.last = c.id;
-    nextCard();
+    return practice ? null : n;
   }
-  function undo() {
-    const u = study.undo.pop(); if (!u) return;
+  function answer(r) {
+    const c = cardById(study.card); if (!c || !study.shown) return;
+    commit(c, r, false); beep(r > 1); nextCard();
+  }
+  function restoreUndo(u) {
     const i = db.cards.findIndex(c => c.id === u.card.id);
     if (i >= 0) db.cards[i] = u.card; else db.cards.push(u.card);
     const dayBefore = JSON.parse(u.dayBefore);
     if (dayBefore) db.days[u.day] = dayBefore; else delete db.days[u.day];
+    study.sinceNew = u.sinceNew; study.queue = u.queue; study.sess = u.sess;
     save();
-    study.card = u.card.id; study.shown = true; study.sinceNew = u.sinceNew; study.shownAt = Date.now();
-    renderCard();
+  }
+  function undo() {
+    const u = study.undo.pop(); if (!u) return;
+    stopListening(); restoreUndo(u);
+    study.card = u.card.id; study.shownAt = Date.now();
+    if (exerciseMode()) { study.ex = buildEx(cardById(study.card), study.mode === 'practice'); study.phase = 'ask'; renderEx(true); }
+    else { study.shown = true; renderCard(); }
     toast('Ответ отменён');
+  }
+
+  /* ---------- звуки ---------- */
+  let actx = null;
+  function beep(ok) {
+    if (!S().sounds) return;
+    try {
+      actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+      const t = actx.currentTime, notes = ok ? [660, 880] : [330, 220];
+      notes.forEach((f, i) => {
+        const o = actx.createOscillator(), g = actx.createGain(), t0 = t + i * 0.09;
+        o.type = ok ? 'sine' : 'triangle'; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.15, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+        o.connect(g).connect(actx.destination); o.start(t0); o.stop(t0 + 0.2);
+      });
+    } catch (e) { /* без звука */ }
   }
 
   /* ---------- экран: добавление ---------- */
@@ -534,6 +914,9 @@
     for (let k = 29; k >= 0; k--) { const d = db.days[today - k]; act.push(d ? d.n : 0); }
     const amax = Math.max(1, ...act);
     const pct = Math.min(100, Math.round(studied / GOAL_WORDS * 100));
+    let ok7 = 0, bad7 = 0;
+    for (let k = 0; k < 7; k++) { const d = db.days[today - k]; if (d) { ok7 += d.ok || 0; bad7 += d.bad || 0; } }
+    const acc7 = ok7 + bad7 >= 10 ? Math.round(ok7 / (ok7 + bad7) * 100) : null;
     view.innerHTML = `
       <section class="stats">
         <div class="tiles">
@@ -543,7 +926,9 @@
           <div class="tile"><b>${st.best}</b><span>лучшая серия</span></div>
         </div>
         <h3>Сегодня</h3>
-        <p>Ответов: <b>${td.n}</b> · новых слов: <b>${td.nw}</b> · ошибок: <b>${td.ag}</b> · время: <b>${Math.round(td.ms / MIN)} мин</b></p>
+        <p>Ответов: <b>${td.n}</b> · новых слов: <b>${td.nw}</b> · ошибок: <b>${td.ag}</b> · время: <b>${Math.round(td.ms / MIN)} мин</b> · <b>${td.xp || 0} XP</b></p>
+        <h3>Точность за 7 дней</h3>
+        ${acc7 === null ? '<p class="muted">Пока мало ответов.</p>' : `<p><b>${acc7}%</b> верных ответов. <span class="muted">${accuracyTip(acc7)}</span></p>`}
         <h3>Цель к 6 мая 2027: ${GOAL_WORDS} слов</h3>
         <div class="progress"><div style="width:${pct}%"></div></div>
         <p class="muted">${studied} из ${GOAL_WORDS} (${pct}%)</p>
@@ -571,6 +956,14 @@
     view.innerHTML = `
       <section class="form settings">
         <h3>Учёба</h3>
+        <label>Как отвечать<select id="sMode">
+          <option value="practice"${s.answerMode !== 'classic' ? ' selected' : ''}>Упражнения с автопроверкой (рекомендуется)</option>
+          <option value="classic"${s.answerMode === 'classic' ? ' selected' : ''}>Карточки с самооценкой, как в Anki</option></select></label>
+        <label class="row">Упражнения с вводом текста<input type="checkbox" id="sTyping" ${s.typing ? 'checked' : ''}></label>
+        <label class="row">Упражнения на произношение (микрофон)<input type="checkbox" id="sSpeaking" ${s.speaking ? 'checked' : ''} ${Recog ? '' : 'disabled'}></label>
+        ${Recog ? '' : '<p class="muted">Этот браузер не умеет распознавать речь, упражнения с микрофоном пропускаются.</p>'}
+        <label class="row">Звуки при ответе<input type="checkbox" id="sSounds" ${s.sounds ? 'checked' : ''}></label>
+        <label class="row">Цель дня, XP<input type="number" min="10" max="2000" step="10" id="sXp" value="${s.dailyXp}"></label>
         <label class="row">Новых карточек в день<input type="number" min="0" max="200" id="sNew" value="${s.newPerDay}"></label>
         <p class="muted">По плану: первый месяц 8, дальше 10.</p>
         <label class="row">Повторений в день, максимум<input type="number" min="1" max="9999" id="sRev" value="${s.reviewsPerDay}"></label>
@@ -592,10 +985,14 @@
           installEvt ? '<button class="btn primary" data-act="install">Установить приложение</button>' :
           isIOS ? '<p class="muted">В Safari нажмите «Поделиться» (квадрат со стрелкой) → «На экран „Домой“».</p>' :
           '<p class="muted">В меню браузера выберите «Установить приложение» или «Добавить на главный экран».</p>'}
-        <p class="muted small">«Запомни» · интервальное повторение по алгоритму SM-2 · работает без интернета.</p>
+        <p class="muted small">«Запомни» · интервальное повторение по алгоритму SM-2 · ответ оценивается автоматически по упражнению · работает без интернета.</p>
       </section>`;
     const num = (id, key, min) => $(id).addEventListener('change', e => { const v = parseInt(e.target.value, 10); if (!isNaN(v) && v >= min) { s[key] = v; save(); toast('Сохранено'); } });
-    num('#sNew', 'newPerDay', 0); num('#sRev', 'reviewsPerDay', 1);
+    num('#sNew', 'newPerDay', 0); num('#sRev', 'reviewsPerDay', 1); num('#sXp', 'dailyXp', 10);
+    $('#sMode').addEventListener('change', e => { s.answerMode = e.target.value; save(); toast('Сохранено'); });
+    $('#sTyping').addEventListener('change', e => { s.typing = e.target.checked; save(); });
+    $('#sSpeaking').addEventListener('change', e => { s.speaking = e.target.checked; save(); });
+    $('#sSounds').addEventListener('change', e => { s.sounds = e.target.checked; save(); if (s.sounds) beep(true); });
     $('#sExFront').addEventListener('change', e => { s.exampleOnFront = e.target.checked; save(); });
     $('#sAuto').addEventListener('change', e => { s.autoplay = e.target.checked; save(); });
     $('#sVoice').addEventListener('change', e => { s.voice = e.target.value; save(); speak('Hello! Nice to meet you.'); });
@@ -651,7 +1048,30 @@
     ans(el) { answer(+el.dataset.r); },
     undo,
     speak(el) { speak(el.dataset.text); },
-    editCur() { openEditor(study.card, v => { if (v === 'delete') nextCard(); else renderCard(); }); },
+    speakSlow(el) { const r = S().rate; S().rate = Math.max(0.5, r * 0.6); speak(el.dataset.text); S().rate = r; },
+    introDone() { if (study.ex) { study.phase = 'ask'; study.ex.start = Date.now(); renderEx(true); } },
+    pick(el) { pickOption(+el.dataset.i); },
+    check: checkTyped,
+    checkTiles,
+    dunno() { if (study.ex && study.phase === 'ask') { study.ex.choice = -1; finish('wrong'); } },
+    hint() {
+      const ex = study.ex; if (!ex || study.phase !== 'ask') return;
+      ex.typed = ($('#ans') || {}).value || ex.typed;
+      ex.hint = Math.min(String(ex.answer).length, ex.hint + 1); renderEx();
+    },
+    tile(el) { const ex = study.ex; if (ex && study.phase === 'ask') { ex.picked.push(+el.dataset.k); renderEx(); } },
+    untile(el) { const ex = study.ex; if (ex && study.phase === 'ask') { ex.picked.splice(+el.dataset.j, 1); renderEx(); } },
+    mic,
+    cantSpeak,
+    override,
+    cont() { nextCard(); },
+    editCur() {
+      openEditor(study.card, v => {
+        if (v === 'delete' || v === 'reset') return nextCard();
+        if (study.ex) { const c = cardById(study.card); study.ex = buildEx(c, study.mode === 'practice'); study.phase = 'ask'; renderEx(); }
+        else renderCard();
+      });
+    },
     edit(el) { openEditor(el.dataset.id, () => renderResults()); },
     bulkAdd,
     testVoice() { speak('Hello! Nice to meet you.'); },
@@ -673,9 +1093,19 @@
     if (a) { e.preventDefault(); e.stopPropagation(); a(el); }
   });
   document.addEventListener('keydown', e => {
-    if (!location.hash.startsWith('#/study/') || $('#dlg').open || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    if (!/^#\/(study|practice)\//.test(location.hash) || $('#dlg').open || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); return; }
     if (!study.card) return;
+    const ex = study.ex;
+    if (ex) {
+      const enter = e.key === 'Enter' || e.key === ' ';
+      if (study.phase === 'intro' && enter) { e.preventDefault(); actions.introDone(); }
+      else if (study.phase === 'feedback' && enter) { e.preventDefault(); nextCard(); }
+      else if (study.phase === 'ask' && ex.options && '1234'.includes(e.key) && e.key) pickOption(+e.key - 1);
+      else if (study.phase === 'ask' && ex.type === 'tiles' && e.key === 'Enter') checkTiles();
+      else if (study.phase === 'ask' && ex.type === 'tiles' && e.key === 'Backspace' && ex.picked.length) { ex.picked.pop(); renderEx(); }
+      return;
+    }
     if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); study.shown ? answer(3) : showAnswer(); }
     else if (study.shown && '1234'.includes(e.key)) answer(+e.key);
     else if (e.key === 'r' || e.key === 'к') speak(cardById(study.card).front);
@@ -686,11 +1116,13 @@
     clearTimeout(study.timer);
     const [, page = '', arg] = (location.hash || '#/').split('/');
     document.querySelectorAll('.tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === (page || 'decks')));
-    if (page !== 'study' && 'speechSynthesis' in window) speechSynthesis.cancel();
+    stopListening();
+    if (page !== 'study' && page !== 'practice' && 'speechSynthesis' in window) speechSynthesis.cancel();
     window.scrollTo(0, 0);
     switch (page) {
       case 'deck': return viewDeck(arg);
       case 'study': return viewStudy(arg);
+      case 'practice': return viewStudy(arg, true);
       case 'add': return viewAdd(arg);
       case 'browse': return viewBrowse(arg);
       case 'stats': return viewStats();
@@ -701,7 +1133,7 @@
   window.addEventListener('hashchange', render);
   // Новый день или возврат в приложение: обновить счётчики.
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !location.hash.startsWith('#/study/') && !$('#dlg').open) render();
+    if (document.visibilityState === 'visible' && !/^#\/(study|practice)\//.test(location.hash) && !$('#dlg').open) render();
   });
   // Если данные изменились в другой вкладке.
   window.addEventListener('storage', e => { if (e.key === STORE_KEY) { load(); render(); } });
@@ -713,5 +1145,5 @@
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   // для проверки из консоли
-  window.__zapomni = { get db() { return db; }, schedule, dayNum, deckCounts };
+  window.__zapomni = { get db() { return db; }, get study() { return study; }, schedule, dayNum, deckCounts, findCloze, judgeText, speechMatch, distractors };
 })();

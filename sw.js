@@ -1,6 +1,6 @@
 // Офлайн-режим: файлы приложения хранятся в кэше телефона.
 // После изменения файлов увеличьте номер версии, чтобы телефон скачал обновление.
-const CACHE = 'zapomni-v1';
+const CACHE = 'zapomni-v2';
 const ASSETS = [
   './', 'index.html', 'styles.css', 'app.js', 'deck.js', 'manifest.webmanifest',
   'icon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'
