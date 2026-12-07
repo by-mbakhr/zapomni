@@ -8,7 +8,7 @@
   const GOAL_WORDS = 1300;
   const DEFAULTS = {
     newPerDay: 10, reviewsPerDay: 200, autoplay: true, rate: 0.9, voice: '', exampleOnFront: false,
-    answerMode: 'practice', typing: true, speaking: true, sounds: true, dailyXp: 300,
+    answerMode: 'practice', typing: true, speaking: true, sounds: true, dailyXp: 300, liveAudio: true,
     learnSteps: [1, 10], relearnSteps: [10], gradIvl: 1, easyIvl: 4, startEase: 2.5,
     easyBonus: 1.3, hardFactor: 1.2, maxIvl: 36500, rollover: 4, learnAhead: 20
   };
@@ -196,25 +196,129 @@
   }
 
   /* ---------- озвучка ---------- */
+  // 1) Слова: живые записи носителей (Викисловарь / Wikimedia Commons), хранятся на устройстве.
+  // 2) Фразы и слова без записи: лучший из голосов телефона. Шуточные и «роботные» голоса iPhone и Mac исключены.
   let voices = [];
+  const NOVELTY = /albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|good news|hysterical|jester|organ|superstar|trinoids|whisper|wobble|zarvox|fred|junior|ralph|kathy|grandma|grandpa|eddy|flo|reed|rocko|sandy|shelley|princess|vicki|victoria|bruce|agnes/i;
+  function voiceScore(v) {
+    const n = v.name || '';
+    if (NOVELTY.test(n)) return -100;
+    let s = 0;
+    if (/premium/i.test(n)) s += 60; else if (/enhanced|natural|neural|online/i.test(n)) s += 45;
+    if (/google us english/i.test(n)) s += 40; else if (/google uk english/i.test(n)) s += 35;
+    if (/samantha|ava|allison|susan|zoe|evan|nathan|\btom\b|\balex\b|nicky|joelle|noelle|aaron|daniel|serena|kate|oliver|jenny|aria|\bguy\b|michelle|karen|moira|tessa/i.test(n)) s += 20;
+    if (/en[-_]US/i.test(v.lang)) s += 8; else if (/en[-_]GB/i.test(v.lang)) s += 5;
+    if (v.localService) s += 2;
+    return s;
+  }
   function loadVoices() {
     if (!('speechSynthesis' in window)) return;
-    voices = speechSynthesis.getVoices().filter(v => /^en(-|_|$)/i.test(v.lang));
+    voices = speechSynthesis.getVoices().filter(v => /^en(-|_|$)/i.test(v.lang) && voiceScore(v) > -100)
+      .sort((a, b) => voiceScore(b) - voiceScore(a));
   }
-  function speak(text) {
+  function bestVoice() {
+    if (!voices.length) loadVoices();
+    return voices.find(v => v.voiceURI === S().voice) || voices[0] || null;
+  }
+  const cleanSpeech = text => String(text || '').replace(/\(.*?\)/g, '').replace(/\s*\/\s*/g, ', ').trim();
+  function ttsSpeak(text, slow) {
     if (!('speechSynthesis' in window)) { toast('Озвучка не поддерживается в этом браузере'); return; }
-    const t = String(text || '').replace(/\(.*?\)/g, '').replace(/\s*\/\s*/g, ', ').trim();
-    if (!t) return;
+    const t = cleanSpeech(text); if (!t) return;
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(t);
     u.lang = 'en-US';
-    if (!voices.length) loadVoices();
-    const v = voices.find(v => v.voiceURI === S().voice) || voices.find(v => /en[-_]US/i.test(v.lang)) || voices[0];
+    const v = bestVoice();
     if (v) { u.voice = v; u.lang = v.lang; }
-    u.rate = S().rate;
+    u.rate = slow ? Math.max(0.5, S().rate * 0.65) : S().rate;
     speechSynthesis.speak(u);
   }
   if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+
+  const AUDIO_CACHE = 'zapomni-audio-v1';
+  const audioReady = new Map();   // слово → objectURL готовой записи
+  const audioPending = new Map(); // слово → Promise
+  let player = null;
+  const audioKey = text => String(text || '').trim().toLowerCase();
+  const AUDIO_MAP_ = window.AUDIO_MAP || {};
+  function commonsMp3(path) {
+    const parts = path.split('/'), name = parts.pop();
+    const enc = encodeURIComponent(name);
+    return `https://upload.wikimedia.org/wikipedia/commons/transcoded/${parts.join('/')}/${enc}/${enc}.mp3`;
+  }
+  // Ищет запись для слова, которого нет в стартовой колоде (одно обращение к Викисловарю и одно к Commons).
+  async function lookupAudioPath(word) {
+    const w = word.replace(/\(.*?\)/g, '').split('/')[0].trim();
+    if (!w || w.split(/\s+/).length > 3) return '';
+    const j = await (await fetch(`https://en.wiktionary.org/w/api.php?action=query&format=json&origin=*&prop=images&imlimit=100&titles=${encodeURIComponent(w)}`)).json();
+    const imgs = Object.values(j.query.pages).flatMap(p => (p.images || []).map(i => i.title));
+    const score = t => (/^File:En-us-/i.test(t) ? 30 : /^File:En-(uk|gb)-/i.test(t) ? 20 : /^File:En-/i.test(t) ? 15 : 10) - (/unstressed|weak/i.test(t) ? 5 : 0);
+    const audio = imgs.filter(t => /\.(ogg|oga|wav|flac|mp3)$/i.test(t) && /^File:(En-(us|uk|gb|au|ca|nz)-|LL-Q1860 \(eng\))/i.test(t)).sort((a, b) => score(b) - score(a));
+    if (!audio.length) return '';
+    const j2 = await (await fetch(`https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&prop=imageinfo&iiprop=url&titles=${encodeURIComponent(audio[0])}`)).json();
+    const page = Object.values(j2.query.pages)[0];
+    const url = page && page.imageinfo && page.imageinfo[0] && page.imageinfo[0].url;
+    if (!url) throw new Error('no url');
+    return decodeURIComponent((url.split('/wikipedia/commons/')[1] || '').split('?')[0]);
+  }
+  function prepareAudio(word) {
+    const key = audioKey(word);
+    if (!S().liveAudio || !key || audioReady.has(key)) return Promise.resolve();
+    if (audioPending.has(key)) return audioPending.get(key);
+    const p = (async () => {
+      db.audio = db.audio || {};
+      let path = AUDIO_MAP_[key] !== undefined ? AUDIO_MAP_[key] : db.audio[key];
+      if (path === undefined) {
+        if (!navigator.onLine) return;
+        path = await lookupAudioPath(word);
+        db.audio[key] = path; save();
+      }
+      if (!path) return;
+      const url = commonsMp3(path);
+      let res = 'caches' in window ? await (await caches.open(AUDIO_CACHE)).match(url) : null;
+      if (!res) {
+        if (!navigator.onLine) return;
+        const net = await fetch(url, { mode: 'cors' });
+        if (!net.ok) { db.audio[key] = ''; save(); return; }
+        if ('caches' in window) await (await caches.open(AUDIO_CACHE)).put(url, net.clone());
+        res = net;
+      }
+      audioReady.set(key, URL.createObjectURL(await res.blob()));
+    })().catch(() => {}).finally(() => audioPending.delete(key));
+    audioPending.set(key, p);
+    return p;
+  }
+  // Заранее подгружает записи слов, которые сегодня встретятся в уроках.
+  let prefetching = false;
+  async function prefetchToday() {
+    if (prefetching || !S().liveAudio || !navigator.onLine) return;
+    prefetching = true;
+    try {
+      const today = dayNum();
+      const list = [];
+      for (const d of db.decks) {
+        const cs = deckCards(d.id);
+        list.push(...cs.filter(c => c.type === 1 || c.type === 3 || (c.type === 2 && c.dueDay <= today + 1)));
+        list.push(...cs.filter(c => c.type === 0).sort((a, b) => a.ord - b.ord).slice(0, S().newPerDay + 10));
+      }
+      for (const c of list) await prepareAudio(c.front);
+    } finally { prefetching = false; }
+  }
+  function speak(text, slow) {
+    const key = audioKey(text);
+    if (S().liveAudio && audioReady.has(key)) {
+      if ('speechSynthesis' in window) speechSynthesis.cancel();
+      player = player || new Audio();
+      player.pause();
+      player.src = audioReady.get(key);
+      player.playbackRate = slow ? 0.7 : 1;
+      if ('preservesPitch' in player) player.preservesPitch = true;
+      player.play().catch(() => ttsSpeak(text, slow));
+      return;
+    }
+    if (player) player.pause();
+    ttsSpeak(text, slow);
+    if (cleanSpeech(text).split(/\s+/).length <= 3) prepareAudio(text);
+  }
 
   /* ---------- интерфейс: общие части ---------- */
   function toast(msg) {
@@ -230,7 +334,8 @@
   const countsHtml = (c, active) =>
     `<span class="counts"><b class="c-new${active === 0 ? ' on' : ''}">${c.new}</b><b class="c-learn${active === 1 ? ' on' : ''}">${c.learn}</b><b class="c-rev${active === 2 ? ' on' : ''}">${c.review}</b></span>`;
   const deckOptions = sel => db.decks.map(d => `<option value="${d.id}"${d.id === sel ? ' selected' : ''}>${esc(d.name)}</option>`).join('');
-  function go(hash) { if (location.hash === hash) render(); else location.hash = hash; }
+  // Переход рисует экран сразу, внутри нажатия: иначе iPhone не даст проиграть звук на первой карточке.
+  function go(hash) { if (location.hash !== hash) history.pushState(null, '', hash); render(); }
 
   /* ---------- экран: колоды ---------- */
   function viewDecks() {
@@ -443,6 +548,7 @@
     study.undo = []; study.sinceNew = 0; study.sess = newSess(); study.lastType = null;
     study.queue = practice ? shuffle(mistakesOf(id).map(c => c.id)) : [];
     nextCard();
+    prefetchToday();
   }
   function nextCard() {
     clearTimeout(study.timer); stopListening();
@@ -952,7 +1058,7 @@
     const s = S();
     const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
     const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-    const vOpts = ['<option value="">Автоматически</option>'].concat(voices.map(v => `<option value="${esc(v.voiceURI)}"${v.voiceURI === s.voice ? ' selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`)).join('');
+    const vOpts = [`<option value="">Автоматически${voices[0] ? ' (' + esc(voices[0].name) + ')' : ''}</option>`].concat(voices.map(v => `<option value="${esc(v.voiceURI)}"${v.voiceURI === s.voice ? ' selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`)).join('');
     view.innerHTML = `
       <section class="form settings">
         <h3>Учёба</h3>
@@ -970,7 +1076,10 @@
         <label class="row">Показывать пример на лицевой стороне<input type="checkbox" id="sExFront" ${s.exampleOnFront ? 'checked' : ''}></label>
         <h3>Озвучка</h3>
         <label class="row">Произносить слово автоматически<input type="checkbox" id="sAuto" ${s.autoplay ? 'checked' : ''}></label>
-        <label>Голос<select id="sVoice">${vOpts}</select></label>
+        <label class="row">Живое произношение слов<input type="checkbox" id="sLive" ${s.liveAudio ? 'checked' : ''}></label>
+        <p class="muted">Слова читают носители языка: записи из Викисловаря. Запись скачивается один раз, когда есть интернет, потом работает без него. Фразы и слова без записи читает голос телефона.</p>
+        <label>Голос телефона (для фраз)<select id="sVoice">${vOpts}</select></label>
+        ${isIOS ? '<p class="muted">Чтобы голос звучал естественнее: Настройки iPhone → Универсальный доступ → Устная речь → Голоса → English → скачайте голос с пометкой «Улучшенный» (например, Ava или Evan). Потом перезапустите приложение и выберите этот голос здесь, если он появился в списке.</p>' : ''}
         <label>Скорость речи: <span id="rateVal">${s.rate}</span><input type="range" min="0.5" max="1.3" step="0.05" id="sRate" value="${s.rate}"></label>
         <button class="btn ghost" data-act="testVoice">🔊 Проверить голос</button>
         <h3>Данные</h3>
@@ -985,7 +1094,7 @@
           installEvt ? '<button class="btn primary" data-act="install">Установить приложение</button>' :
           isIOS ? '<p class="muted">В Safari нажмите «Поделиться» (квадрат со стрелкой) → «На экран „Домой“».</p>' :
           '<p class="muted">В меню браузера выберите «Установить приложение» или «Добавить на главный экран».</p>'}
-        <p class="muted small">«Запомни» · интервальное повторение по алгоритму SM-2 · ответ оценивается автоматически по упражнению · работает без интернета.</p>
+        <p class="muted small">«Запомни» · интервальное повторение по алгоритму SM-2 · ответ оценивается автоматически по упражнению · работает без интернета.<br>Записи произношения: Wikimedia Commons / Викисловарь, лицензия CC BY-SA.</p>
       </section>`;
     const num = (id, key, min) => $(id).addEventListener('change', e => { const v = parseInt(e.target.value, 10); if (!isNaN(v) && v >= min) { s[key] = v; save(); toast('Сохранено'); } });
     num('#sNew', 'newPerDay', 0); num('#sRev', 'reviewsPerDay', 1); num('#sXp', 'dailyXp', 10);
@@ -995,6 +1104,7 @@
     $('#sSounds').addEventListener('change', e => { s.sounds = e.target.checked; save(); if (s.sounds) beep(true); });
     $('#sExFront').addEventListener('change', e => { s.exampleOnFront = e.target.checked; save(); });
     $('#sAuto').addEventListener('change', e => { s.autoplay = e.target.checked; save(); });
+    $('#sLive').addEventListener('change', e => { s.liveAudio = e.target.checked; save(); if (s.liveAudio) prefetchToday(); });
     $('#sVoice').addEventListener('change', e => { s.voice = e.target.value; save(); speak('Hello! Nice to meet you.'); });
     $('#sRate').addEventListener('input', e => { s.rate = parseFloat(e.target.value); $('#rateVal').textContent = s.rate; save(); });
     $('#importFile').addEventListener('change', importFile);
@@ -1048,7 +1158,7 @@
     ans(el) { answer(+el.dataset.r); },
     undo,
     speak(el) { speak(el.dataset.text); },
-    speakSlow(el) { const r = S().rate; S().rate = Math.max(0.5, r * 0.6); speak(el.dataset.text); S().rate = r; },
+    speakSlow(el) { speak(el.dataset.text, true); },
     introDone() { if (study.ex) { study.phase = 'ask'; study.ex.start = Date.now(); renderEx(true); } },
     pick(el) { pickOption(+el.dataset.i); },
     check: checkTyped,
@@ -1130,7 +1240,14 @@
       default: return viewDecks();
     }
   }
-  window.addEventListener('hashchange', render);
+  // При переходе по ссылке браузер шлёт и popstate, и hashchange: рисуем один раз.
+  let navSeen = { hash: null, t: 0 };
+  const onNav = () => {
+    if (navSeen.hash === location.hash && Date.now() - navSeen.t < 300) return;
+    navSeen = { hash: location.hash, t: Date.now() }; render();
+  };
+  window.addEventListener('hashchange', onNav);
+  window.addEventListener('popstate', onNav);
   // Новый день или возврат в приложение: обновить счётчики.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && !/^#\/(study|practice)\//.test(location.hash) && !$('#dlg').open) render();
@@ -1140,10 +1257,12 @@
 
   load();
   render();
+  setTimeout(prefetchToday, 1500);
+  window.addEventListener('online', () => prefetchToday());
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   // для проверки из консоли
-  window.__zapomni = { get db() { return db; }, get study() { return study; }, schedule, dayNum, deckCounts, findCloze, judgeText, speechMatch, distractors };
+  window.__zapomni = { lookupAudioPath, prepareAudio, audioReady, get db() { return db; }, get study() { return study; }, schedule, dayNum, deckCounts, findCloze, judgeText, speechMatch, distractors };
 })();
