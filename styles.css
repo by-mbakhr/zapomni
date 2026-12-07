@@ -250,3 +250,50 @@ dialog h2 { margin: 12px 0 0; font-size: 20px; }
   opacity: 0; pointer-events: none; transition: .25s; z-index: 20; max-width: 90vw; text-align: center;
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* ---------- конструктор фраз ---------- */
+.tabs a { min-width: 0; font-size: 10.5px; white-space: nowrap; }
+:root { --r-who: #2f6fe4; --r-aux: #e8590c; --r-verb: #2b9348; --r-be: #8e44c9; --r-details: #0f9b9b; }
+@media (prefers-color-scheme: dark) { :root { --r-who: #6ea0ff; --r-aux: #ff8a50; --r-verb: #5fd17b; --r-be: #c08cf0; --r-details: #4fd1cf; } }
+.r-who { --rc: var(--r-who); } .r-aux { --rc: var(--r-aux); } .r-verb { --rc: var(--r-verb); } .r-be { --rc: var(--r-be); } .r-details { --rc: var(--r-details); }
+.sb { display: inline-block; padding: 5px 10px; border-radius: 10px; font-weight: 600; font-size: 15px;
+  background: color-mix(in srgb, var(--rc) 14%, var(--surface)); color: var(--rc); border: 1.5px solid var(--rc); }
+.scheme { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 14px; }
+.scheme .arrow { color: var(--muted); }
+.legend-roles { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
+.lesson-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; margin-bottom: 14px; }
+.lesson-card p { margin: 6px 0; }
+.lc-head { display: flex; gap: 8px; align-items: center; }
+.row-btns { display: flex; gap: 8px; margin-top: 10px; }
+.row-btns .btn { flex: 1; }
+.small { font-size: 14px; }
+.xr-input { display: flex; flex-direction: column; gap: 8px; }
+.xr-input input { width: 100%; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.dots { display: flex; justify-content: center; gap: 6px; margin: 2px 0 12px; }
+.dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.dots i.on { background: var(--accent); }
+.tcard h2 { margin-top: 0; }
+.tex { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.tex-row { text-align: left; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); padding: 9px 12px; display: grid; grid-template-columns: 1fr auto; gap: 0 8px; }
+.tex-row span { color: var(--muted); font-size: 15px; grid-column: 1; }
+.tex-row em { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--accent); font-style: normal; font-size: 14px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+.chip { border: 1px solid var(--line); background: var(--surface); border-radius: 20px; padding: 5px 11px; font-size: 15px; }
+.tiles-pool { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.tiles-answer.built .tile.on { border-color: var(--rc); color: var(--rc); background: color-mix(in srgb, var(--rc) 10%, var(--surface)); }
+.tile.bad { border-color: var(--a1); color: var(--a1); }
+.shake { animation: shake .35s; }
+@keyframes shake { 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
+.g-hint { background: color-mix(in srgb, var(--a1) 10%, var(--surface)); border-left: 4px solid var(--a1); border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; font-size: 15px; }
+.g-hint b { display: block; color: var(--a1); }
+.xray { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 6px; text-align: left; }
+.xrow { display: grid; grid-template-columns: minmax(84px, auto) 1fr; gap: 10px; align-items: start; }
+.xchip { display: flex; flex-direction: column; padding: 5px 10px; border-radius: 10px; border: 1.5px solid var(--rc); color: var(--rc);
+  background: color-mix(in srgb, var(--rc) 12%, var(--surface)); font-weight: 700; font-size: 17px; }
+.xchip small { font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+.xwhy { font-size: 14.5px; line-height: 1.35; color: var(--text); }
+.xwarn { display: block; color: var(--a1); font-weight: 600; margin-top: 3px; }
+.xray-dlg h2 { margin-top: 0; }
+.xr-sent { font-size: 19px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.sheet .xray .xwhy { color: var(--text); }
+.sheet .sub { margin: 4px 0 8px; }

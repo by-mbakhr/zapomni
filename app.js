@@ -1135,6 +1135,298 @@
     e.target.value = '';
   }
 
+  /* ---------- языковой конструктор ---------- */
+  const G = window.GRAMMAR || { roles: {}, patterns: {}, rules: {}, lessons: [] };
+  const gstate = () => { db.gram = db.gram || { lessons: {}, ph: {} }; db.gram.lessons = db.gram.lessons || {}; db.gram.ph = db.gram.ph || {}; return db.gram; };
+  const lessonById = id => G.lessons.find(l => l.id === id);
+  const allPhrases = () => G.lessons.flatMap(l => l.phrases.map(p => ({ ...p, lesson: l.id })));
+  const phraseById = id => allPhrases().find(p => p.id === id);
+  const roleLabel = r => (G.roles[r] || { label: r }).label;
+  const gMistakes = () => allPhrases().filter(p => (gstate().ph[p.id] || {}).mistake);
+  const phraseTokens = p => p.blocks.flatMap(b => b.text.split(/\s+/).map(w => ({ w, role: b.role })));
+  const tileText = w => w === 'I' || /^I'/.test(w) ? w : w.toLowerCase();
+  const sameWord = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+  function schemeHtml(scheme) {
+    return `<div class="scheme">${scheme.map(([role, text]) => `<span class="sb r-${role}">${esc(text)}</span>`).join('<span class="arrow">→</span>')}</div>`;
+  }
+  function patternLine(pattern) {
+    const p = G.patterns[pattern]; if (!p) return '';
+    return `<p class="sub">Схема «${esc(p.title)}»: ${p.order.map(roleLabel).join(' → ')}</p>`;
+  }
+  function xrayHtml(x) {
+    return `<div class="xray">${x.blocks.map(b => `
+      <div class="xrow"><span class="xchip r-${b.role}"><small>${esc(roleLabel(b.role))}</small>${esc(b.text)}</span>
+        <span class="xwhy">${esc(b.why || '')}${b.warn ? `<b class="xwarn">⚠ ${esc(b.warn)}</b>` : ''}</span></div>`).join('')}
+      </div>${patternLine(x.pattern)}`;
+  }
+
+  // Разбор любой простой фразы уровня A1 по ролям. Для фраз из уроков берётся готовый ручной разбор.
+  const PRON = { i: '1s', you: '2', he: '3s', she: '3s', it: '3s', we: 'p', they: 'p' };
+  const OBJ = { me: 'I', him: 'he', her: 'she', us: 'we', them: 'they' };
+  const DET = /^(my|your|his|her|its|our|their|the|a|an|this|that|these|those)$/i;
+  const DO_AUX = { do: 'do', does: 'does', "don't": 'do', "doesn't": 'does', did: 'did', "didn't": 'did' };
+  const MODAL = /^(can|can't|cannot|will|won't|should|must|could|would)$/i;
+  const BE = { am: '1s', is: '3s', are: 'p', was: 'past', were: 'past', "isn't": '3s', "aren't": 'p', "wasn't": 'past', "weren't": 'past' };
+  const VERBS = new Set('want like need have know live work go eat drink see love speak read write make take give get come play run sleep buy pay meet learn understand watch help think say tell call try ask feel leave put mean keep begin start show hear walk wait send remember forget cost open stop study cook'.split(' '));
+  // Начальная форма из формы с -s (likes → like, goes → go, studies → study, has → have) и обратно.
+  function stem(w) {
+    w = w.toLowerCase();
+    if (w === 'has') return 'have';
+    if (/ies$/.test(w) && VERBS.has(w.slice(0, -3) + 'y')) return w.slice(0, -3) + 'y';
+    if (/es$/.test(w) && VERBS.has(w.slice(0, -2))) return w.slice(0, -2);
+    if (/[^s]s$/.test(w) && VERBS.has(w.slice(0, -1))) return w.slice(0, -1);
+    return null;
+  }
+  function withS(w) {
+    w = w.toLowerCase();
+    if (w === 'have') return 'has';
+    if (/(o|s|sh|ch|x|z)$/.test(w)) return w + 'es';
+    if (/[^aeiou]y$/.test(w)) return w.slice(0, -1) + 'ies';
+    return w + 's';
+  }
+  const expected = { '1s': { be: 'am', aux: 'do' }, '2': { be: 'are', aux: 'do' }, p: { be: 'are', aux: 'do' }, '3s': { be: 'is', aux: 'does' } };
+  function personOf(word) {
+    const l = word.toLowerCase();
+    if (PRON[l]) return PRON[l];
+    if (OBJ[l]) return PRON[OBJ[l].toLowerCase()];
+    return /[^s]s$/i.test(l) ? 'p' : '3s';
+  }
+  function parsePhrase(text) {
+    const known = allPhrases().find(p => norm(p.en) === norm(text));
+    if (known) return { blocks: known.blocks, pattern: known.pattern, manual: true };
+    const raw = String(text).replace(/[.,!?]/g, ' ').trim().split(/\s+/).filter(Boolean);
+    const t = [];
+    for (const w of raw) {
+      const m = /^(i|you|we|they|he|she|it)('m|'re|'s)$/i.exec(w);
+      if (m) { t.push(m[1], { "'m": 'am', "'re": 'are', "'s": 'is' }[m[2].toLowerCase()]); continue; }
+      t.push(w);
+    }
+    if (!t.length) return null;
+    const L = t.map(w => w.toLowerCase());
+    const isAux = w => w in DO_AUX || MODAL.test(w);
+    const isBe = w => w in BE;
+    const blocks = []; let i = 0, q = false, helper = null, neg = false;
+    const takeNot = () => { if (L[i] === 'not') { neg = true; i++; return ' not'; } return ''; };
+    if (isAux(L[0]) || isBe(L[0])) { q = true; helper = { role: isBe(L[0]) ? 'be' : 'aux', text: t[0], w: L[0] }; i = 1; }
+    // Кто
+    let who;
+    if (PRON[L[i]] || OBJ[L[i]]) { who = t[i]; i++; }
+    else if (DET.test(L[i] || '') && t[i + 1]) { who = t[i] + ' ' + t[i + 1]; i += 2; }
+    else if (t[i]) { who = t[i]; i++; }
+    const person = personOf(who ? who.split(' ').pop() : '');
+    if (q) blocks.push(helper);
+    if (who) blocks.push({ role: 'who', text: who });
+    if (!q) {
+      if (L[i] && isAux(L[i])) { helper = { role: 'aux', text: t[i], w: L[i] }; i++; helper.text += takeNot(); blocks.push(helper); }
+      else if (L[i] && isBe(L[i])) { helper = { role: 'be', text: t[i], w: L[i] }; i++; helper.text += takeNot(); blocks.push(helper); }
+      else if (L[i] === 'not') { blocks.push({ role: 'aux', text: 'not', warn: 'Одно not перед действием не ставят. Нужен помощник: don\'t или doesn\'t.' }); i++; neg = true; }
+    } else helper.text += takeNot();
+    if (/n't$/.test(helper ? helper.w : '')) neg = true;
+    // Действие
+    let verb = null;
+    if (L[i] && (!helper || helper.role === 'aux' || /ing$/.test(L[i]) || VERBS.has(L[i]) || stem(L[i]))) {
+      if (!helper || helper.role === 'aux' || /ing$/.test(L[i]) || VERBS.has(L[i]) || stem(L[i])) { verb = { role: 'verb', text: t[i], w: L[i] }; i++; blocks.push(verb); }
+    }
+    if (i < t.length) blocks.push({ role: 'details', text: t.slice(i).join(' ') });
+    // Пояснения и проверка согласования
+    const exp = expected[person] || expected['3s'];
+    const three = person === '3s';
+    for (const b of blocks) {
+      if (b.role === 'who') {
+        const l = b.text.toLowerCase();
+        b.why = person === '1s' ? 'Я. С I: am, do / don\'t, действие без -s.'
+          : three ? 'Один человек или предмет (как he / she / it): is, does / doesn\'t, действие с -s.'
+          : 'Ты, вы, мы, они или несколько предметов: are, do / don\'t, действие без -s.';
+        if (OBJ[l]) b.warn = `На месте «Кто» нужно ${OBJ[l]}, а не ${b.text}.`;
+      } else if (b.role === 'aux') {
+        if (b.text === 'not') continue;
+        const base = DO_AUX[b.w];
+        if (base === 'do' || base === 'does') {
+          b.why = q ? `Вопрос: помощник выходит вперёд, перед «Кто».` : neg ? `Отрицание: помощник + not (${base === 'does' ? "doesn't = does not" : "don't = do not"}).` : 'В обычном утверждении помощник do / does обычно не нужен.';
+          if (base !== exp.aux) b.warn = three ? 'Для he / she / it нужно does / doesn\'t.' : 'Для I / you / we / they нужно do / don\'t.';
+          if (!q && !neg) b.warn = (b.warn ? b.warn + ' ' : '') + 'В утверждении его обычно убирают: I want, she works.';
+        } else if (base === 'did') b.why = 'did — помощник прошлого времени, одинаковый для всех. Действие после него без -s и без -ed.';
+        else b.why = `${b.text} — особый помощник (может, будет, должен). После него действие в начальной форме.`;
+      } else if (b.role === 'be') {
+        b.why = 'Действия нет, поэтому стоит am / is / are (быть).' + (q ? ' В вопросе выходит вперёд.' : '') + (neg ? ' not стоит сразу после него.' : '');
+        if (BE[b.w] !== 'past' && b.w.replace("n't", '') !== exp.be) b.warn = `С «${who}» нужно ${exp.be}.`;
+      } else if (b.role === 'verb') {
+        const helperIsDo = helper && helper.role === 'aux';
+        if (helper && helper.role === 'be' && !/ing$/.test(b.w)) b.warn = 'am / is / are перед действием не ставят: I want, а не I am want.';
+        if (helperIsDo) {
+          b.why = 'После помощника действие в начальной форме, без -s.';
+          if (stem(b.w)) b.warn = `Уберите -s: ${stem(b.w)}.`;
+        } else if (/ing$/.test(b.w)) b.why = 'Действие с -ing: происходит прямо сейчас.';
+        else if (three) {
+          b.why = 'Действие сразу после «Кто». С he / she / it добавляется -s.';
+          if (!/s$/.test(b.w)) b.warn = `Добавьте -s: ${withS(b.w)}.`;
+        } else {
+          b.why = 'Действие сразу после «Кто», без -s.';
+          if (stem(b.w)) b.warn = `С «${who}» -s не нужно: ${stem(b.w)}.`;
+        }
+      } else if (b.role === 'details') b.why = 'Детали: что, где, когда. Стоят в конце.';
+    }
+    const pattern = helper && helper.role === 'be' ? (q ? 'be_q' : neg ? 'be_neg' : 'be') : q ? 'question' : neg ? 'negative' : 'statement';
+    return { blocks, pattern, manual: false };
+  }
+  function openXray(text) {
+    const x = parsePhrase(text);
+    const dlg = $('#dlg');
+    dlg.innerHTML = `<div class="form xray-dlg"><h2>Рентген фразы</h2>
+      <p class="xr-sent">${esc(text)} ${speakBtn(text, 'sm')}</p>
+      ${x ? xrayHtml(x) : '<p class="muted">Не удалось разобрать фразу.</p>'}
+      ${x && !x.manual ? '<p class="muted small">Разобрано автоматически по простым правилам уровня A1. Сложные фразы могут разобраться неточно.</p>' : ''}
+      <form method="dialog"><button class="btn primary">Закрыть</button></form></div>`;
+    dlg.onclose = null; dlg.showModal();
+  }
+
+  function viewGrammar() {
+    setTop('Конструктор фраз');
+    const st = gstate(), mist = gMistakes().length;
+    view.innerHTML = `
+      <section class="grammar">
+        <p class="muted">Собирайте английские фразы из блоков. Правила объясняются по-простому, без терминов.</p>
+        <div class="legend-roles">${Object.keys(G.roles).map(r => `<span class="sb r-${r}">${esc(roleLabel(r))}</span>`).join('')}</div>
+        ${G.lessons.map(l => {
+          const clean = l.phrases.filter(p => (st.ph[p.id] || {}).ok > 0).length;
+          return `<div class="lesson-card"><div class="lc-head"><span class="badge">${esc(l.level)}</span><b>${esc(l.title)}</b></div>
+            <p class="muted">${esc(l.subtitle || '')}</p>
+            <div class="progress thin"><div style="width:${clean / l.phrases.length * 100}%"></div></div>
+            <p class="muted small">Без ошибок собрано: ${clean} из ${l.phrases.length}</p>
+            <div class="row-btns"><button class="btn ghost" data-go="#/glesson/${l.id}">Теория${(st.lessons[l.id] || {}).theory ? ' ✓' : ''}</button>
+              <button class="btn primary" data-go="#/gtrain/${l.id}">Тренировка</button></div></div>`;
+        }).join('')}
+        ${mist ? `<button class="btn ghost" data-go="#/gtrain/mistakes">Работа над ошибками (${mist})</button>` : ''}
+        <h3>Рентген фразы</h3>
+        <p class="muted">Напишите простую фразу по-английски, и приложение разложит её на блоки.</p>
+        <div class="xr-input"><input id="xrIn" lang="en" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="She doesn't like coffee.">
+          <button class="btn primary" data-act="xrayInput">Разобрать</button></div>
+      </section>`;
+    const inp = $('#xrIn');
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); actions.xrayInput(); } });
+  }
+
+  const glesson = { id: null, i: 0 };
+  function viewGLesson(id) {
+    const l = lessonById(id); if (!l) return go('#/grammar');
+    if (glesson.id !== id) { glesson.id = id; glesson.i = 0; }
+    setTop(l.title, { back: '#/grammar', tabs: false });
+    const n = l.theory.length, i = Math.min(glesson.i, n);
+    if (i === n) {
+      gstate().lessons[id] = { ...(gstate().lessons[id] || {}), theory: true }; save();
+      view.innerHTML = `<section class="theory">
+        <h2>Слова урока</h2><p class="muted">Нажмите на слово, чтобы услышать.</p>
+        <div class="chips">${l.words.map(([en, ru]) => `<button class="chip" data-act="speak" data-text="${esc(en)}"><b>${esc(en)}</b> ${esc(ru)}</button>`).join('')}</div>
+        <div class="answer-bar two"><button class="btn ghost" data-act="gPrev">Назад</button><button class="btn primary big" data-go="#/gtrain/${id}">Начать тренировку</button></div>
+      </section>`;
+      return;
+    }
+    const t = l.theory[i];
+    view.innerHTML = `<section class="theory">
+      <div class="dots">${l.theory.map((_, k) => `<i class="${k === i ? 'on' : ''}"></i>`).join('')}<i class="${i === n ? 'on' : ''}"></i></div>
+      <div class="card tcard"><h2>${esc(t.title)}</h2>${schemeHtml(t.scheme)}<p>${esc(t.text)}</p>
+        <div class="tex">${t.examples.map(([en, ru]) => `<button class="tex-row" data-act="xray" data-text="${esc(en)}"><b>${esc(en)}</b><span>${esc(ru)}</span><em>разбор ›</em></button>`).join('')}</div>
+      </div>
+      <div class="answer-bar two">${i ? '<button class="btn ghost" data-act="gPrev">Назад</button>' : ''}<button class="btn primary big" data-act="gNext">Дальше</button></div>
+    </section>`;
+  }
+
+  const gt = { lesson: null, queue: [], cur: null, sess: null, phase: 'ask' };
+  function viewGTrain(id) {
+    const ids = id === 'mistakes' ? gMistakes().map(p => p.id) : (lessonById(id) || { phrases: [] }).phrases.map(p => p.id);
+    if (!ids.length) return go('#/grammar');
+    gt.lesson = id; gt.queue = ids.slice(); gt.sess = newSess(); gt.cur = null;
+    nextPhrase();
+  }
+  function nextPhrase() {
+    const id = gt.queue.shift();
+    if (!id) { gt.cur = null; return renderGDone(); }
+    const p = phraseById(id);
+    const answer = phraseTokens(p).map(t => ({ ...t, w: tileText(t.w) }));
+    const pool = shuffle([...answer.map(a => ({ w: a.w })), ...(p.traps || []).map(t => ({ w: tileText(t.w), rule: t.rule }))]);
+    gt.cur = { p, answer, pool, picked: [], mistakes: 0, hint: null, wrongK: null, start: Date.now() };
+    gt.phase = 'ask'; renderGTrain();
+  }
+  function renderGTrain() {
+    const c = gt.cur, p = c.p, fb = gt.phase === 'feedback';
+    const done = gt.sess.n, rem = gt.queue.length + (fb ? 0 : 1);
+    setTop(gt.lesson === 'mistakes' ? 'Ошибки в фразах' : 'Тренировка', { back: '#/grammar', tabs: false });
+    const used = new Set(c.picked);
+    view.innerHTML = `<div class="prog-row"><div class="prog"><div style="width:${Math.round(done / (done + rem) * 100)}%"></div></div><span class="xp">${gt.sess.xp} XP</span></div>
+      <section class="ex ${fb ? 'with-sheet' : ''}">
+        <h2 class="ex-title">Соберите фразу</h2>
+        <div class="prompt ru">${esc(p.ru)}</div>
+        <div class="tiles-answer built">${c.picked.map(k => {
+          const role = c.answer[c.picked.indexOf(k)].role;
+          return `<span class="tile r-${role} on">${esc(c.pool[k].w)}</span>`;
+        }).join('') || '<span class="muted">Нажимайте на слова по порядку</span>'}</div>
+        ${c.hint && !fb ? `<div class="g-hint"><b>${esc(c.hint.title)}</b> ${esc(c.hint.text)}</div>` : ''}
+        ${fb ? '' : `<div class="tiles-pool">${c.pool.map((t, k) => `<button class="tile ${used.has(k) ? 'used' : ''} ${c.wrongK === k ? 'bad shake' : ''}" data-act="gTile" data-k="${k}" ${used.has(k) ? 'disabled' : ''}>${esc(t.w)}</button>`).join('')}</div>`}
+      </section>
+      <div class="answer-bar ${fb ? 'fb' : 'two'}">${fb ? `<div class="sheet ${c.mistakes ? 'bad' : 'good'}">
+          <div class="fb-head">${c.mistakes ? `Собрано, ошибок: ${c.mistakes}` : pickOne(['Верно!', 'Отлично!', 'Чисто!'])}</div>
+          <div class="fb-ans"><b>${esc(p.en)}</b> ${speakBtn(p.en, 'sm')}</div>
+          ${xrayHtml({ blocks: p.blocks, pattern: p.pattern })}
+          ${c.mistakes ? '<small class="fb-next">Эта фраза вернётся в конце тренировки и попадёт в «Работу над ошибками».</small>' : ''}
+          <button class="btn big ${c.mistakes ? 'badb' : 'okb'}" data-act="gCont">Продолжить</button></div>`
+        : `<button class="btn ghost wide" data-act="gHelp">Подсказать слово</button>`}</div>`;
+  }
+  function ruleHint(tile, exp, p) {
+    if (tile.rule && G.rules[tile.rule]) return G.rules[tile.rule];
+    const order = (G.patterns[p.pattern] || { order: [] }).order.map(roleLabel).join(' → ');
+    return { title: 'Порядок слов', text: `Сейчас нужен блок «${roleLabel(exp.role)}». Схема: ${order}.` };
+  }
+  function gTap(k) {
+    const c = gt.cur; if (!c || gt.phase !== 'ask') return;
+    const exp = c.answer[c.picked.length], tile = c.pool[k];
+    if (sameWord(tile.w, exp.w)) {
+      c.picked.push(k); c.hint = null; c.wrongK = null;
+      if (c.picked.length === c.answer.length) return finishPhrase();
+      renderGTrain();
+    } else {
+      c.mistakes++; c.wrongK = k; c.hint = ruleHint(tile, exp, c.p);
+      beep(false); renderGTrain();
+    }
+  }
+  function gHelp() {
+    const c = gt.cur; if (!c || gt.phase !== 'ask') return;
+    const exp = c.answer[c.picked.length];
+    const k = c.pool.findIndex((t, idx) => !c.picked.includes(idx) && sameWord(t.w, exp.w));
+    c.mistakes++; c.hint = { title: 'Подсказка', text: `Следующий блок — «${roleLabel(exp.role)}»: ${exp.w}.` };
+    if (k >= 0) { c.picked.push(k); c.wrongK = null; if (c.picked.length === c.answer.length) return finishPhrase(); }
+    renderGTrain();
+  }
+  function finishPhrase() {
+    const c = gt.cur, now = Date.now(), today = dayNum(now);
+    const ph = gstate().ph[c.p.id] = gstate().ph[c.p.id] || { ok: 0, bad: 0 };
+    const clean = c.mistakes === 0;
+    if (clean) { ph.ok++; ph.mistake = false; } else { ph.bad++; ph.mistake = true; ph.lastWrong = now; gt.queue.push(c.p.id); }
+    const xp = clean ? 15 : 5;
+    const d = dayStats(today, true);
+    d.n++; d.xp = (d.xp || 0) + xp; d.gram = (d.gram || 0) + 1;
+    if (clean) d.ok = (d.ok || 0) + 1; else d.bad = (d.bad || 0) + 1;
+    d.ms += Math.min(now - c.start, 90e3);
+    gt.sess.n++; if (clean) gt.sess.ok++; gt.sess.xp += xp;
+    save();
+    gt.phase = 'feedback'; beep(clean); renderGTrain();
+    speak(c.p.en);
+  }
+  function renderGDone() {
+    setTop('Тренировка', { back: '#/grammar', tabs: false });
+    const s = gt.sess, acc = s.n ? Math.round(s.ok / s.n * 100) : 0, td = dayStats(dayNum()) || {};
+    const goal = S().dailyXp, xpToday = td.xp || 0, mist = gMistakes().length;
+    view.innerHTML = `<section class="overview">
+      <p class="done big-emoji">🧩</p><p class="done">Тренировка закончена!</p>
+      <div class="tiles3"><div class="tile"><b>+${s.xp}</b><span>XP</span></div><div class="tile"><b>${acc}%</b><span>с первого раза</span></div>
+        <div class="tile"><b>${Math.max(1, Math.round((Date.now() - s.start) / MIN))}</b><span>мин</span></div></div>
+      <p class="muted">Цель дня: ${Math.min(xpToday, goal)} из ${goal} XP${xpToday >= goal ? ' ✓' : ''}</p>
+      <div class="progress"><div style="width:${Math.min(100, xpToday / goal * 100)}%"></div></div>
+      <button class="btn primary" data-go="#/grammar">К урокам</button>
+      ${mist ? `<button class="btn ghost" data-go="#/gtrain/mistakes">Работа над ошибками (${mist})</button>` : ''}
+    </section>`;
+  }
+
   /* ---------- действия ---------- */
   const actions = {
     newDeck() {
@@ -1193,6 +1485,13 @@
       if (!confirm('Точно удалить? Восстановить будет нельзя.')) return;
       localStorage.removeItem(STORE_KEY); load(); go('#/');
     },
+    xray(el) { openXray(el.dataset.text); },
+    xrayInput() { const v = (($('#xrIn') || {}).value || '').trim(); if (v) openXray(v); else toast('Напишите фразу по-английски'); },
+    gNext() { glesson.i++; render(); },
+    gPrev() { glesson.i = Math.max(0, glesson.i - 1); render(); },
+    gTile(el) { gTap(+el.dataset.k); },
+    gHelp,
+    gCont() { nextPhrase(); },
     async install() { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; render(); }
   };
   document.addEventListener('click', e => {
@@ -1225,7 +1524,8 @@
   function render() {
     clearTimeout(study.timer);
     const [, page = '', arg] = (location.hash || '#/').split('/');
-    document.querySelectorAll('.tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === (page || 'decks')));
+    const tab = /^(glesson|gtrain)$/.test(page) ? 'grammar' : (page || 'decks');
+    document.querySelectorAll('.tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
     stopListening();
     if (page !== 'study' && page !== 'practice' && 'speechSynthesis' in window) speechSynthesis.cancel();
     window.scrollTo(0, 0);
@@ -1237,6 +1537,9 @@
       case 'browse': return viewBrowse(arg);
       case 'stats': return viewStats();
       case 'settings': return viewSettings();
+      case 'grammar': return viewGrammar();
+      case 'glesson': return viewGLesson(arg);
+      case 'gtrain': return viewGTrain(arg);
       default: return viewDecks();
     }
   }
@@ -1264,5 +1567,5 @@
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   // для проверки из консоли
-  window.__zapomni = { lookupAudioPath, prepareAudio, audioReady, get db() { return db; }, get study() { return study; }, schedule, dayNum, deckCounts, findCloze, judgeText, speechMatch, distractors };
+  window.__zapomni = { lookupAudioPath, prepareAudio, audioReady, get db() { return db; }, get study() { return study; }, schedule, dayNum, deckCounts, findCloze, judgeText, speechMatch, distractors, parsePhrase, get gt() { return gt; } };
 })();
